@@ -14,8 +14,8 @@ namespace App\Repositories;
 
 use App\DataMapper\InvoiceItem;
 use App\Factory\InvoiceFactory;
+use App\Helpers\ProductAllocation\AggregateProductAllocationToInvoiceItems;
 use App\Models\Product;
-use App\Models\Project;
 
 /**
  * Class for project repository.
@@ -34,35 +34,35 @@ class ProjectRepository extends BaseRepository
 
         foreach ($projects as $project) {
             $project->tasks()
-                    ->withTrashed()
-                    ->whereNull('invoice_id')
-                    ->where('is_deleted', 0)
-                    ->cursor()
-                    ->each(function ($task, $key) use (&$lines) {
+                ->withTrashed()
+                ->whereNull('invoice_id')
+                ->where('is_deleted', 0)
+                ->cursor()
+                ->each(function ($task, $key) use (&$lines) {
 
-                        if (!$task->isRunning()) {
-                            if ($key == 0 && $task->company->invoice_task_project) {
-                                $body = '<div class="project-header">'.$task->project->name.'</div>' .$task->project?->public_notes ?? ''; //@phpstan-ignore-line
-                                $body .= '<div class="task-time-details">'.$task->description().'</div>';
-                            } elseif (!$task->company->invoice_task_hours && !$task->company->invoice_task_timelog && !$task->company->invoice_task_datelog && !$task->company->invoice_task_item_description) {
-                                $body = $task->description ?? '';
-                            } else {
-                                $body = '<div class="task-time-details">'.$task->description().'</div>';
-                            }
-
-                            $item = new InvoiceItem();
-                            $item->quantity = $task->getQuantity();
-                            $item->cost = $task->getRate();
-                            $item->product_key = '';
-                            $item->notes = $body;
-                            $item->task_id = $task->hashed_id;
-                            $item->tax_id = (string) Product::PRODUCT_TYPE_SERVICE;
-                            $item->type_id = '2';
-
-                            $lines[] = $item;
+                    if (!$task->isRunning()) {
+                        if ($key == 0 && $task->company->invoice_task_project) {
+                            $body = '<div class="project-header">' . $task->project->name . '</div>' . $task->project?->public_notes ?? ''; //@phpstan-ignore-line
+                            $body .= '<div class="task-time-details">' . $task->description() . '</div>';
+                        } elseif (!$task->company->invoice_task_hours && !$task->company->invoice_task_timelog && !$task->company->invoice_task_datelog && !$task->company->invoice_task_item_description) {
+                            $body = $task->description ?? '';
+                        } else {
+                            $body = '<div class="task-time-details">' . $task->description() . '</div>';
                         }
 
-                    });
+                        $item = new InvoiceItem();
+                        $item->quantity = $task->getQuantity();
+                        $item->cost = $task->getRate();
+                        $item->product_key = '';
+                        $item->notes = $body;
+                        $item->task_id = $task->hashed_id;
+                        $item->tax_id = (string) Product::PRODUCT_TYPE_SERVICE;
+                        $item->type_id = '2';
+
+                        $lines[] = $item;
+                    }
+
+                });
 
             $project->expenses()
                 ->withTrashed()
@@ -92,8 +92,24 @@ class ProjectRepository extends BaseRepository
 
         }
 
-        $invoice->uses_inclusive_taxes = $project->company->settings->inclusive_taxes ?? false;
         $invoice->line_items = $lines;
+
+        foreach ($projects as $project) {
+
+            $product_allocations = $project->product_allocations()
+                ->whereNull('invoice_id')
+                ->where('quantity', '<>', 0)
+                ->where('should_be_invoiced', true)
+                ->where('is_deleted', 0)
+                ->get()
+                ->all();
+            if (count($product_allocations) > 0) {
+                $invoice = (new AggregateProductAllocationToInvoiceItems($invoice, $product_allocations))->aggregate();
+            }
+
+        }
+
+        $invoice->uses_inclusive_taxes = $project->company->settings->inclusive_taxes ?? false;
 
         return $invoice;
 

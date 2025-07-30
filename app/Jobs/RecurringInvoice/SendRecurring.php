@@ -71,23 +71,34 @@ class SendRecurring implements ShouldQueue
         $date = now()->setTimezone($this->recurring_invoice->client->timezone()->name)->format('Y-m-d');
         $invoice->date = $date;
 
-        nlog("Recurring Invoice Date Set on Invoice = {$invoice->date} - ". now()->format('Y-m-d'));
+        nlog("Recurring Invoice Date Set on Invoice = {$invoice->date} - " . now()->format('Y-m-d'));
 
         $invoice->due_date = $this->recurring_invoice->calculateDueDate($date);
         $invoice->recurring_id = $this->recurring_invoice->id;
         $invoice->saveQuietly();
 
+        // populate with outstanding, not already invoiced product allocations
+        $product_allocations = $this->recurring_invoice->product_allocations()
+            ->whereNull('invoice_id')
+            ->where('quantity', '<>', 0)
+            ->where('should_be_invoiced', true)
+            ->where('is_deleted', 0)
+            ->get()->all();
+        if (count($product_allocations) > 0) {
+            $invoice = $invoice->service()->applyProductAllocations($product_allocations)->save();
+        }
+
         if ($invoice->client->getSetting('auto_email_invoice')) {
             $invoice = $invoice->service()
-                               ->markSent()
-                               ->applyNumber()
-                               ->fillDefaults(true)
-                               ->adjustInventory()
-                               ->save();
+                ->markSent()
+                ->applyNumber()
+                ->fillDefaults(true)
+                ->adjustInventory()
+                ->save();
         } else {
             $invoice = $invoice->service()
-                               ->fillDefaults(true)
-                               ->save();
+                ->fillDefaults(true)
+                ->save();
         }
 
         if ($this->recurring_invoice->auto_bill == 'always') {
@@ -161,7 +172,7 @@ class SendRecurring implements ShouldQueue
         }
 
         $invoice->invitations->each(function ($invitation) use ($invoice) {
-            if ($invitation->contact && ! $invitation->contact->trashed() && strlen($invitation->contact->email) >= 1 && $invoice->client->getSetting('auto_email_invoice') && !$invitation->contact->is_locked) {
+            if ($invitation->contact && !$invitation->contact->trashed() && strlen($invitation->contact->email) >= 1 && $invoice->client->getSetting('auto_email_invoice') && !$invitation->contact->is_locked) {
                 try {
                     EmailEntity::dispatch($invitation->withoutRelations(), $invoice->company->db, 'invoice')->delay(rand(1, 2));
                 } catch (\Exception $e) {
@@ -206,7 +217,7 @@ class SendRecurring implements ShouldQueue
         $job_failure->string_metric6 = $exception->getMessage();
 
         LightLogs::create($job_failure)
-                 ->send();
+            ->send();
 
         nlog($exception->getMessage());
     }
