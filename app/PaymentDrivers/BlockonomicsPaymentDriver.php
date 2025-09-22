@@ -21,6 +21,7 @@ use App\Models\GatewayType;
 use App\Models\PaymentHash;
 use App\Models\PaymentType;
 use App\Utils\Traits\MakesHash;
+use App\Jobs\Util\SystemLogger;
 use App\Exceptions\PaymentFailed;
 use Illuminate\Support\Facades\Http;
 use App\PaymentDrivers\Blockonomics\Blockonomics;
@@ -91,7 +92,6 @@ class BlockonomicsPaymentDriver extends BaseDriver
 
     public function processWebhookRequest(PaymentWebhookRequest $request)
     {
-
         $company = $request->getCompany();
 
         // Re-introduce secret in a later stage if needed.
@@ -102,50 +102,163 @@ class BlockonomicsPaymentDriver extends BaseDriver
         //     throw new PaymentFailed('Secret does not match');
         // }
 
-        $txid = $request->txid;
-        $value = $request->value;
+        $txid   = $request->txid;
+        $value  = $request->value;
         $status = $request->status;
-        $addr = $request->addr;
+        $addr   = $request->addr;
 
-        if ($txid === $this->test_txid) {
-            $payment = Payment::query()
+        $payment = ($txid === $this->test_txid)
+            ? Payment::query()
                 ->where('company_id', $company->id)
                 ->where('private_notes', "$addr - $value")
-                ->firstOrFail();
-        } else {
-            $payment = Payment::query()
+                ->first()
+            : Payment::query()
                 ->where('company_id', $company->id)
                 ->where('transaction_reference', $txid)
-                ->firstOrFail();
+                ->first();
+
+        // If payment doesn't exist yet, let paymentResponse handle creation
+        if (!$payment) {
+            return response()->json(['message' => 'Payment not found'], 200);
         }
 
-        // Already completed payment, no need to update status
+        // If payment is already completed, no need to process again
         if ($payment->status_id == Payment::STATUS_COMPLETED) {
-            return response()->json([], 200);
+            return response()->json(['message' => 'Payment already completed'], 200);
         }
 
-        switch ($status) {
-            case 0:
-                $statusId = Payment::STATUS_PENDING;
-                break;
-            case 1:
-                $statusId = Payment::STATUS_PENDING;
-                break;
-            case 2:
-                $statusId = Payment::STATUS_COMPLETED;
-                break;
-            default:
-                $statusId = Payment::STATUS_PENDING;
+        // Only process confirmed payments (status 2)
+        if ((int) $status !== 2) {
+            return response()->json(['message' => 'Only confirmed payments processed'], 200);
         }
 
-        if ($payment->status_id !== $statusId) {
-            $payment->status_id = $statusId;
-            $payment->save();
-        }
-        return response()->json([], 200);
+        // Update payment to completed
+        $payment->status_id = Payment::STATUS_COMPLETED;
+        $payment->save();
 
+        // Find the associated invoice using multiple methods for reliability
+        $invoice = null;
+
+        // Method 1: Through payment hash (most reliable)
+        if ($payment_hash = PaymentHash::where('payment_id', $payment->id)->first()) {
+            $invoice = $payment_hash->fee_invoice ?? $payment_hash->paymentable;
+        }
+
+        // Method 2: Direct relationship (fallback)
+        if (!$invoice) {
+            $invoice = $payment->invoices()->first();
+        }
+
+        if (!$invoice) {
+            return response()->json(['message' => 'No associated invoice found'], 200);
+        }
+
+        // Store original balance for logging
+        $original_balance = $invoice->balance;
+
+        // Debug: Log current payment-invoice relationship
+        $payment_invoices = $payment->invoices;
+        $invoice_payments = $invoice->payments;
+
+        SystemLogger::dispatch(
+            [
+                'debug' => 'payment_invoice_relationship',
+                'payment_id' => $payment->id,
+                'payment_amount' => $payment->amount,
+                'payment_status' => $payment->status_id,
+                'invoice_id' => $invoice->id,
+                'invoice_balance_before' => $original_balance,
+                'invoice_amount' => $invoice->amount,
+                'payment_invoices_count' => $payment_invoices->count(),
+                'invoice_payments_count' => $invoice_payments->count(),
+                'invoice_paid_to_date' => $invoice->paid_to_date ?? 'null',
+            ],
+            SystemLog::CATEGORY_GATEWAY_RESPONSE,
+            SystemLog::EVENT_GATEWAY_SUCCESS,
+            SystemLog::TYPE_BLOCKONOMICS,
+            $payment->client ?? $company->clients()->first(),
+            $company,
+        );
+
+        // Ensure the payment is properly linked to the invoice
+        if (!$payment->invoices()->where('invoices.id', $invoice->id)->exists()) {
+            // Manually attach the payment to the invoice if not linked
+            $payment->invoices()->attach($invoice->id, [
+                'amount' => $payment->amount,
+                'refunded' => 0,
+            ]);
+        }
+
+        // Force InvoiceNinja to recalculate the invoice balance and amounts
+        $invoice = $invoice->calc()->getInvoice();
+
+        // Debug: Check if calc() worked properly
+        $total_payments = $invoice->payments()
+            ->where('status_id', Payment::STATUS_COMPLETED)
+            ->sum('payments.amount');
+
+        $expected_balance = $invoice->amount - $total_payments;
+
+        // If calc() didn't update the balance properly, do manual calculation
+        if ($invoice->balance != $expected_balance) {
+            SystemLogger::dispatch(
+                [
+                    'debug' => 'manual_balance_calculation',
+                    'invoice_balance_from_calc' => $invoice->balance,
+                    'expected_balance' => $expected_balance,
+                    'total_payments' => $total_payments,
+                    'invoice_amount' => $invoice->amount,
+                ],
+                SystemLog::CATEGORY_GATEWAY_RESPONSE,
+                SystemLog::EVENT_GATEWAY_SUCCESS,
+                SystemLog::TYPE_BLOCKONOMICS,
+                $payment->client ?? $company->clients()->first(),
+                $company,
+            );
+
+            // Manual calculation - this will handle negative balances correctly
+            $invoice->balance = $expected_balance;
+            $invoice->paid_to_date = $total_payments;
+        }
+
+        // Set correct status based on final balance
+        if ($invoice->balance <= 0) {
+            $invoice->status_id = Invoice::STATUS_PAID;
+        } else {
+            $invoice->status_id = Invoice::STATUS_PARTIAL;
+        }
+
+        $invoice->save();
+
+        // Log the successful payment confirmation
+        SystemLogger::dispatch(
+            [
+                'payment_id' => $payment->id,
+                'invoice_id' => $invoice->id,
+                'status_change' => 'confirmed',
+                'balance_before' => $original_balance,
+                'balance_after' => $invoice->balance,
+                'webhook_data' => [
+                    'txid' => $txid,
+                    'value' => $value,
+                    'status' => $status,
+                    'addr' => $addr
+                ]
+            ],
+            SystemLog::CATEGORY_GATEWAY_RESPONSE,
+            SystemLog::EVENT_GATEWAY_SUCCESS,
+            SystemLog::TYPE_BLOCKONOMICS,
+            $payment->client ?? $company->clients()->first(),
+            $company,
+        );
+
+        return response()->json([
+            'message' => 'Payment confirmed successfully',
+            'payment_id' => $payment->id,
+            'invoice_status' => $invoice->status_id,
+            'invoice_balance' => $invoice->balance
+        ], 200);
     }
-
 
     public function refund(Payment $payment, $amount, $return_client_response = false)
     {
